@@ -997,6 +997,53 @@ def _text_completion(model, text, usage, finish_reason="stop",
 # reporting KV pressure within a minute of coming up.
 _MTT_RETRY_S = 60.0
 
+# Engine DP-replica affinity (engy-core gateway knob `dp_affinity`, mirrors
+# engy-core refminer). An sglang serve run with --data-parallel-size N keeps
+# one radix cache PER DP replica and spreads requests over the replicas by
+# load, so the turns of one conversation land on different replicas and the
+# first ~N turns are cold even though the gateway put them all on this worker
+# (2026-12-08, deepseek-v4.1-flash dp4: exactly 4 cold of 20 same-prefix
+# requests). The gateway marks a SERVE with `engy_dp_hint` (a stable 31-bit
+# int per conversation); this miner turns it into sglang's per-request
+# `routed_dp_rank` = hint % dp_size (data_parallel_controller
+# `maybe_external_dp_rank_routing`, honoured before every load-balance
+# method). The hint itself is never forwarded: the engine bodies are built
+# from whitelists.
+DP_HINT_FIELD = "engy_dp_hint"
+# How often a serve's dp_size is re-read from /server_info on the heartbeat
+# path (a serve restarted with another --dp-size must not keep the old one: a
+# routed_dp_rank >= dp_size is a 400), and how soon a failed read retries.
+DP_PROBE_S = 300.0
+DP_PROBE_RETRY_S = 60.0
+
+
+def dp_rank_for(hint, dp_size) -> int | None:
+    """sglang `routed_dp_rank` for gateway hint `hint` on a serve with
+    `dp_size` DP replicas, or None = send no rank (the engine balances as
+    before): no / malformed hint, unknown dp_size, or dp_size <= 1."""
+    if isinstance(hint, bool) or not isinstance(hint, int) or hint < 0:
+        return None
+    if isinstance(dp_size, bool) or not isinstance(dp_size, int) or dp_size <= 1:
+        return None
+    return hint % dp_size
+
+
+def engine_dp_size(info) -> int | None:
+    """DP replica count of an sglang serve from its /server_info body, or None
+    when it cannot be routed by rank: not sglang (no `dp_size`), a PD
+    (disaggregated) serve, where the router owns DP placement, or a garbage
+    value. 1 for a dp1 serve."""
+    if not isinstance(info, dict):
+        return None
+    mode = info.get("disaggregation_mode")
+    if mode not in (None, "", "null"):
+        return None
+    try:
+        n = int(info.get("dp_size"))
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 1 else None
+
 # vLLM has no /get_load. It publishes the same pressure on its Prometheus
 # /metrics instead: `vllm:kv_cache_usage_perc` (0..1, one sample per engine;
 # vLLM before the V1 rename called it `vllm:gpu_cache_usage_perc`), running and
@@ -1104,6 +1151,11 @@ class Serve:
         self._mtt_retry: dict = {}   # per-serve: earliest monotonic retry
         self._pf_prev: dict = {}     # per-serve /v1/loads prefill counters
         self._mode: dict = {}        # per-serve /get_server_info PD mode
+        # Per request url: the serve's DP replica count (engine_dp_size),
+        # refreshed on the heartbeat path (_probe_dp); missing / None =
+        # unknown -> no routed_dp_rank. `_dp_next`: monotonic next probe.
+        self.dp_size: dict[str, int | None] = {}
+        self._dp_next: dict[str, float] = {}
 
     def _pick(self) -> str:
         pool = [u for u in self.urls if u not in self._down] or self.urls
@@ -1326,6 +1378,49 @@ class Serve:
         except Exception:
             return None
 
+    def _fronted(self) -> bool:
+        """True when the request url is a front (sgl-router, PD) rather than
+        the engine itself: the router owns DP placement there, so no rank."""
+        return bool(self.health_urls) or self.load_urls != self.urls
+
+    async def _probe_dp(self, c) -> None:
+        """Refresh `dp_size[url]` for every request url from the serve's
+        /server_info (/get_server_info on older sglang) every DP_PROBE_S; a
+        failed read keeps the last value and retries after DP_PROBE_RETRY_S.
+        Heartbeat path only (kv_load), never the request path. A fronted
+        serve (see `_fronted`) is never probed and never routed. Never
+        raises."""
+        if self._fronted():
+            return
+        for u in self.urls:
+            now = time.monotonic()
+            if now < self._dp_next.get(u, 0.0):
+                continue
+            # Claim the slot first: concurrent kv_load callers (one heartbeat
+            # per leg, the backlog watch, PING) must not all probe at once.
+            self._dp_next[u] = now + DP_PROBE_RETRY_S
+            root = self._root(u)
+            for path in ("/server_info", "/get_server_info"):
+                try:
+                    r = await c.get(root + path)
+                    if getattr(r, "status_code", 0) != 200:
+                        continue
+                    self.dp_size[u] = engine_dp_size(r.json())
+                    self._dp_next[u] = now + DP_PROBE_S
+                    break
+                except Exception:
+                    continue
+
+    def _dp_route(self, url: str, request: dict, body: dict) -> dict:
+        """`body` plus sglang `routed_dp_rank` when the gateway sent a DP hint
+        (`engy_dp_hint`) and the serve at `url` has dp_size > 1
+        (`dp_rank_for`); otherwise `body` unchanged. The hint itself is
+        never copied into `body`."""
+        rank = dp_rank_for(request.get(DP_HINT_FIELD), self.dp_size.get(url))
+        if rank is not None:
+            body["routed_dp_rank"] = rank
+        return body
+
     async def kv_load(self):
         """Live KV-cache pressure across the local serve(s): tokens occupied vs
         the pool size, summed over every scheduler of every serve url, from
@@ -1348,6 +1443,7 @@ class Serve:
         try:
             timeout = httpx.Timeout(4.0, connect=3.0)
             async with httpx.AsyncClient(timeout=timeout) as c:
+                await self._probe_dp(c)
                 for u in self.load_urls:
                     root = self._root(u)
                     # /v1/loads FIRST. sglang 0.5.20 (kimi-k3 B300s) answers
@@ -1549,7 +1645,8 @@ class Serve:
             async with httpx.AsyncClient(timeout=timeout) as c:
                 if is_span_scoring(request):
                     r = await c.post(self._root(url) + "/generate",
-                                     content=_json_body(self._generate_body(request)),
+                                     content=_json_body(self._dp_route(
+                                         url, request, self._generate_body(request))),
                                      headers=_JSON_HEADERS)
                     _raise_with_body(r)
                     j = r.json()
@@ -1577,7 +1674,8 @@ class Serve:
                                             finish, _span_logprobs(meta))
 
                 r = await c.post(self._v1(url) + "/completions",
-                                 content=_json_body(self._text_body(request)),
+                                 content=_json_body(self._dp_route(
+                                     url, request, self._text_body(request))),
                                  headers=_JSON_HEADERS)
                 _raise_with_body(r)
                 j = r.json()
@@ -1593,7 +1691,7 @@ class Serve:
         """Yield ("delta", delta_dict) as the serve produces tokens, then
         ("done", output) once with the assembled OpenAI-shaped body."""
         url = self._pick()
-        body = self._chat_body(request, stream=True)
+        body = self._dp_route(url, request, self._chat_body(request, stream=True))
         text_parts: list[str] = []
         usage: dict = {}
         finish = "stop"

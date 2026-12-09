@@ -1613,6 +1613,12 @@ _BOTH_V1 = {"loads": [{**SGLANG_V1_LOADS["loads"][0],
                        "gen_throughput": 88.5}]}
 
 
+# The engine DP-size probe (Serve._probe_dp, every DP_PROBE_S) runs first on
+# a fresh serve; none of these engines reports dp_size, so it asks both paths.
+# What follows it is the per-heartbeat KV probe these tests pin.
+_DP_PROBE_HITS = ["/server_info", "/get_server_info"]
+
+
 def test_serve_answering_both_uses_v1_loads_and_keeps_kv_numbers(monkeypatch):
     # Old path (/get_load only): the reference numbers.
     _counting_routes(monkeypatch, {
@@ -1630,7 +1636,7 @@ def test_serve_answering_both_uses_v1_loads_and_keeps_kv_numbers(monkeypatch):
     for k in ("limit", "reqs", "waiting", "ranks", "pending"):
         assert kv[k] == old[k], k
     assert abs(kv["used"] - old["used"]) <= 1000 and kv["frac"] == old["frac"]
-    assert hits == ["/v1/loads"]            # one probe; /get_load not also asked
+    assert hits == _DP_PROBE_HITS + ["/v1/loads"]   # one KV probe; /get_load not also asked
 
 
 def test_serve_with_only_get_load_keeps_old_behaviour(monkeypatch):
@@ -1641,7 +1647,8 @@ def test_serve_with_only_get_load_keeps_old_behaviour(monkeypatch):
     kv = asyncio.run(_kv_serve().kv_load())
     assert kv == {"used": 500, "reqs": 2, "waiting": 1, "pending": 7,
                   "ranks": 1, "limit": 1000, "frac": 0.5}
-    assert hits[:2] == ["/v1/loads", "/get_load"] and "/metrics" not in hits
+    assert hits[:4] == _DP_PROBE_HITS + ["/v1/loads", "/get_load"]
+    assert "/metrics" not in hits
 
 
 def test_serve_with_only_v1_loads_is_unchanged(monkeypatch):
@@ -1650,7 +1657,7 @@ def test_serve_with_only_v1_loads_is_unchanged(monkeypatch):
     assert kv["limit"] == 11536384 and kv["frac"] == 0.92 and kv["used"] == 10_613_473
     assert kv["reqs"] == 6 and kv["waiting"] == 4 and kv["pending"] == 0
     assert kv["uncached"] == 15_757 and kv["gen_tps"] == 88.5
-    assert hits == ["/v1/loads"]
+    assert hits == _DP_PROBE_HITS + ["/v1/loads"]
 
 
 def test_a_slow_leg_never_blocks_the_request_path():
