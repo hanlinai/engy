@@ -126,6 +126,37 @@ def test_engine_dp_size():
     assert tm.engine_dp_size(None) is None
 
 
+def test_engine_dp_size_attention_dp():
+    """Newer sglang: `--data-parallel-size 4 --enable-dp-attention` reports
+    dp_size 1 + attn_dp_size 4 (live d41 boxes, 2026-12-10); sglang accepts
+    routed_dp_rank in [0, dp_size * attn_dp_size)."""
+    live = {"dp_size": 1, "attn_dp_size": 4, "enable_dp_attention": True,
+            "disaggregation_mode": "null"}
+    assert tm.engine_dp_size(live) == 4
+    assert tm.engine_dp_size({"dp_size": 1, "attn_dp_size": 1}) == 1
+    assert tm.engine_dp_size({"dp_size": 2, "attn_dp_size": None}) == 2
+    assert tm.engine_dp_size({"dp_size": 1, "attn_dp_size": 4,
+                              "disaggregation_mode": "decode"}) is None
+    assert tm.engine_dp_size({"dp_size": 1, "attn_dp_size": "x"}) is None
+    assert tm.engine_dp_size({"dp_size": 1, "attn_dp_size": 0}) is None
+    assert tm.engine_dp_size({"dp_size": 1, "attn_dp_size": True}) is None
+    assert tm.engine_dp_size({"attn_dp_size": 4}) is None   # no dp_size
+
+
+def test_attention_dp_serve_routes(monkeypatch):
+    """End to end on the live d41 /server_info shape: rank in 0..3."""
+    eng = _engine(monkeypatch, {"dp_size": 1, "attn_dp_size": 4,
+                                "enable_dp_attention": True,
+                                "disaggregation_mode": "null"})
+    s = _serve()
+    asyncio.run(s.kv_load())
+    assert s.dp_size == {URL: 4}
+    _chat(s, 7)
+    (got,) = eng.bodies("/v1/chat/completions")
+    assert got["routed_dp_rank"] == 3
+    assert H not in got
+
+
 # ---- end to end through Serve ----
 
 def test_dp4_routes_stably_and_strips_the_hint(monkeypatch):
