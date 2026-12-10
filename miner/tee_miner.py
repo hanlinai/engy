@@ -1029,10 +1029,19 @@ def dp_rank_for(hint, dp_size) -> int | None:
 
 
 def engine_dp_size(info) -> int | None:
-    """DP replica count of an sglang serve from its /server_info body, or None
-    when it cannot be routed by rank: not sglang (no `dp_size`), a PD
-    (disaggregated) serve, where the router owns DP placement, or a garbage
-    value. 1 for a dp1 serve."""
+    """Number of DP ranks an sglang serve accepts in `routed_dp_rank`, from its
+    /server_info body, or None when it cannot be routed by rank: not sglang
+    (no `dp_size`), a PD (disaggregated) serve, where the router owns DP
+    placement, or a garbage value. 1 for a dp1 serve.
+
+    sglang validates `routed_dp_rank` against `num_dp_ranks = dp_size *
+    attn_dp_size` (runtime_context.num_dp_ranks_of). Newer builds resolve
+    `--data-parallel-size N --enable-dp-attention` into `attn_dp_size = N`
+    and report `dp_size = 1`; every DP-attention rank still keeps its own
+    prefix cache. The deepseek-v4.1-flash boxes run this way (/server_info:
+    dp_size 1, attn_dp_size 4), so reading `dp_size` alone gave 1 and no
+    rank was ever sent. Older builds report no `attn_dp_size` (taken as 1)
+    and put N in `dp_size`."""
     if not isinstance(info, dict):
         return None
     mode = info.get("disaggregation_mode")
@@ -1040,9 +1049,15 @@ def engine_dp_size(info) -> int | None:
         return None
     try:
         n = int(info.get("dp_size"))
+        attn = info.get("attn_dp_size")
+        a = 1 if attn is None else int(attn)
     except (TypeError, ValueError):
         return None
-    return n if n >= 1 else None
+    if isinstance(info.get("dp_size"), bool) or isinstance(attn, bool):
+        return None
+    if n < 1 or a < 1:
+        return None
+    return n * a
 
 # vLLM has no /get_load. It publishes the same pressure on its Prometheus
 # /metrics instead: `vllm:kv_cache_usage_perc` (0..1, one sample per engine;
