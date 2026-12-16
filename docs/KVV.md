@@ -22,3 +22,6 @@ in thinking mode) fails the same way on the official Moonshot API; see
   ([sha256](https://github.com/hanlinai/engy/releases/download/kvv-k3.1-pro-20261216/engy-kvv-kimi-k3.1-pro-20261216.tar.gz.sha256)):
   inspect-ai `.eval` logs for OCRBench / MMMU Pro / ToolCall, BEAM answers
   and judge scores, pre-flight junit reports.
+- [DeepSWE raw results, 31 MB](https://github.com/hanlinai/engy/releases/download/kvv-k3.1-pro-20261216/engy-kvv-kimi-k3.1-pro-20261216-deepswe.tar.gz)
+  ([sha256](https://github.com/hanlinai/engy/releases/download/kvv-k3.1-pro-20261216/engy-kvv-kimi-k3.1-pro-20261216-deepswe.tar.gz.sha256)):
+  per-task agent trajectories, graded patches and verifier output for all 113 tasks.
