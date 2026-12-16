@@ -25,3 +25,6 @@ in thinking mode) fails the same way on the official Moonshot API; see
 - [DeepSWE raw results, 31 MB](https://github.com/hanlinai/engy/releases/download/kvv-k3.1-pro-20261216/engy-kvv-kimi-k3.1-pro-20261216-deepswe.tar.gz)
   ([sha256](https://github.com/hanlinai/engy/releases/download/kvv-k3.1-pro-20261216/engy-kvv-kimi-k3.1-pro-20261216-deepswe.tar.gz.sha256)):
   per-task agent trajectories, graded patches and verifier output for all 113 tasks.
+- [DeepSWE attempt log, 0.6 MB](https://github.com/hanlinai/engy/releases/download/kvv-k3.1-pro-20261216/engy-kvv-kimi-k3.1-pro-20261216-deepswe-attempts.tar.gz)
+  ([sha256](https://github.com/hanlinai/engy/releases/download/kvv-k3.1-pro-20261216/engy-kvv-kimi-k3.1-pro-20261216-deepswe-attempts.tar.gz.sha256)):
+  every attempt per task, including the 64 first-pass environment errors and their single re-runs.
