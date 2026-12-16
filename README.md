@@ -17,6 +17,7 @@ not the machine.
 players, the proof, scoring and emissions, and gateway routing on one page.
 
 - API and pricing: [engy.ai](https://engy.ai)
+- Kimi Vendor Verifier results: [docs/KVV.md](docs/KVV.md)
 - Subnet: netuid 53 on Bittensor
 - Company: [hanlin.ai](https://hanlin.ai)
 - Contact: ning@engy.ai
