@@ -13,10 +13,14 @@ and staging 3600) every payload was silently rejected as stale — a total
 outage with no error, no exit and a healthy heartbeat. There is now nothing
 left to keep in sync.
 
-Replay is bounded by `should_submit`'s monotonic guard (never accept an epoch
-older than the one already applied), a local state comparison that needs no
-notion of "current epoch". That covers the case where the serving
-infrastructure is compromised but the master key is not.
+Replay is bounded by the validator's own state: an epoch older than the one
+already applied is never used. `validator._resolve_weights` treats such a
+payload like a failed fetch, so the cached vector keeps the validator on
+chain, and `should_submit`'s monotonic guard refuses it a second time. Both
+are local state comparisons that need no notion of "current epoch". That
+covers a RUNNING validator when the serving infrastructure is compromised but
+the master key is not. A validator with no state (fresh, or state lost) has
+nothing to compare against and accepts whichever signed epoch it is served.
 
 Binding: the master signs `sha256(result_json)`, not the top-level `weights`
 field. The weight vector actually submitted MUST be extracted from the
@@ -71,7 +75,11 @@ def verify_payload(payload: dict, *, master_hotkey: str,
         return False, "malformed", None, None
 
     # Binding step: the served digest must equal the hash of the served bytes.
-    local_digest = hashlib.sha256(result_json.encode("utf-8")).hexdigest()
+    try:
+        raw_bytes = result_json.encode("utf-8")
+    except UnicodeEncodeError:     # lone surrogate: not valid UTF-8 text
+        return False, "malformed", None, None
+    local_digest = hashlib.sha256(raw_bytes).hexdigest()
     if local_digest != payload.get("digest"):
         return False, "digest", None, None
 
@@ -93,7 +101,7 @@ def verify_payload(payload: dict, *, master_hotkey: str,
 
     try:
         result = json.loads(result_json)
-    except ValueError:
+    except (ValueError, RecursionError):   # RecursionError: absurd nesting
         return False, "malformed", None, None
     if (not isinstance(result, dict)
             or result.get("epoch_index") != idx
@@ -120,7 +128,10 @@ def fetch_weights(api_base: str, timeout: float = 30.0, client: httpx.Client | N
                 body.extend(chunk)
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise httpx.HTTPError("response exceeded size cap")
-            return json.loads(bytes(body))
+            try:
+                return json.loads(bytes(body))
+            except RecursionError as e:   # surfaced as the ValueError callers handle
+                raise ValueError("response nested too deeply") from e
     finally:
         if own:
             client.close()
