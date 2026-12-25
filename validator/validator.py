@@ -206,12 +206,23 @@ def _resolve_weights(cfg: dict, state: dict, *, now: float,
     else:
         ok, reason, weights, idx = verify_payload(
             payload, master_hotkey=cfg["master_hotkey"], netuid=cfg["netuid"])
-        if ok:
+        applied = last_applied(state)
+        if ok and applied is not None and idx < applied:
+            # Genuinely signed, but older than what this validator already
+            # put on chain. Returning it as a success would make every tick
+            # end in `skipped:too-soon` and never submit again, until
+            # last_update ages past activity_cutoff. It is unusable, so it is
+            # handled like a failed fetch: the cached vector keeps us on chain.
+            print(f"[sync] served epoch {idx} is older than applied epoch "
+                  f"{applied} — ignoring it", flush=True)
+            failure = f"rejected:stale-epoch:{idx}"
+        elif ok:
             # payload["digest"] is verified equal to sha256(result_json) inside
             # verify_payload, so it is the digest of the bytes we accepted.
             return weights, idx, payload.get("digest"), False, None
-        print(f"[sync] payload rejected: {reason}", flush=True)
-        failure = f"rejected:{reason}"
+        else:
+            print(f"[sync] payload rejected: {reason}", flush=True)
+            failure = f"rejected:{reason}"
 
     applied = last_applied(state)
     cached = cached_weights(state)

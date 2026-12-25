@@ -130,7 +130,11 @@ is current, and pins no `epoch_s` or `genesis_ts` locally. The provider owns
 the timeline. A replayed old payload is stopped instead by a monotonic guard —
 an epoch older than the one already applied is never submitted — which is a
 local state comparison requiring no clock and nothing the provider can
-influence.
+influence. A validator served such a payload keeps resubmitting the vector it
+already landed, exactly as it does when the fetch fails, so a replay cannot
+take it off chain either. The guard needs state to compare against: a
+validator started with none (new, or after its data volume was deleted)
+accepts whichever signed epoch it is served first.
 
 ## Dev setup
 
