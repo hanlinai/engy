@@ -279,8 +279,22 @@ def _run_tick(cfg: dict, *, now: float, client: httpx.Client | None = None,
 
     weights, epoch, digest, from_cache, failure = _resolve_weights(
         cfg, state, now=now, client=client)
+    held = failure          # why there is no payload, when there is none
     if failure is not None:
-        return failure
+        if applied is None:
+            return failure
+        # Something was submitted for epoch `applied`, but there is no cached
+        # vector to fall back on: the earlier submission was itself a standby
+        # (a standby advances the anchor and deliberately caches nothing), or
+        # the cache did not survive. Returning the failure here would end
+        # every tick before the chain is contacted, and last_update would age
+        # past activity_cutoff -- the stall the cache fallback exists to
+        # prevent. So keep the validator on chain the same way an unlandable
+        # payload does: on the normal resubmit schedule, with whatever
+        # `_standby_vector` can offer (here, the burn).
+        print(f"[sync] no usable payload ({failure}) and no cached vector — "
+              f"holding epoch {applied} with a standby submission", flush=True)
+        weights, epoch, digest, from_cache = [], applied, None, True
 
     is_new_epoch = applied is None or epoch > applied
     interval = cfg.get("resubmit_blocks", RESUBMIT_BLOCKS)
@@ -336,16 +350,17 @@ def _run_tick(cfg: dict, *, now: float, client: httpx.Client | None = None,
         # Distinct from a chain error: the payload is fine, but none of it
         # lands. For a burn this is what a wrong provider owner_hotkey looks
         # like, so name that rather than leave a generic failure in the log.
-        who = target or ", ".join(hk for hk, _ in weights[:5])
-        print(f"[chain] none of the payload's hotkeys are registered on chain "
-              f"({who}). For a burn this usually means the provider's "
-              f"owner_hotkey is wrong.", flush=True)
+        if weights:
+            who = target or ", ".join(hk for hk, _ in weights[:5])
+            print(f"[chain] none of the payload's hotkeys are registered on "
+                  f"chain ({who}). For a burn this usually means the "
+                  f"provider's owner_hotkey is wrong.", flush=True)
         fallback, standby = _standby_vector(chain, state, view.hotkeys,
                                             from_cache=from_cache)
         if fallback is None:
             print("[chain] no standby vector available — submitting nothing, "
                   "keeping last weights", flush=True)
-            return "submit-failed"
+            return held or "submit-failed"
         uids, ws = chain.resolve_uids(fallback, view.hotkeys)
 
     if not chain.set_weights(view, wallet=cfg["wallet"],

@@ -843,3 +843,57 @@ def test_a_skipped_tick_says_when_it_will_act(tmp_path, capsys):
                 chain=fake) == "skipped:too-soon"
     out = capsys.readouterr().out
     assert str(IDX) in out and "20" in out    # epoch, and blocks still to wait
+
+
+# --- an applied epoch with no cached vector (the earlier submit was a standby) ---
+
+def _burn_then(tmp_path):
+    """A validator whose only submission so far was a standby burn: the anchor
+    says epoch IDX is applied, and there is no cached vector."""
+    cfg = _cfg(tmp_path)
+    fake = FakeChain(hotkeys=["5SomeoneElse", EXPECTED_OWNER_HOTKEY])
+    client = _client(_payload_with([["5Ghost", 65535]]))
+    assert tick(cfg, now=NOW, client=client, chain=fake) == "standby:burn"
+    s = read_state(cfg["state_file"])
+    assert last_applied(s) == IDX and cached_weights(s) is None
+    return cfg, fake
+
+
+def test_an_older_epoch_with_no_cache_still_keeps_the_validator_on_chain(tmp_path):
+    # Stale payload + applied epoch + no cache used to return the failure on
+    # every tick without contacting the chain, so last_update aged out.
+    cfg, fake = _burn_then(tmp_path)
+    older = _payload_with_epoch(IDX - 1, [["5Evil", 65535]])
+    fake.block = DUE_BLOCK
+    out = tick(cfg, now=NOW + INTERVAL_S, client=_client(older), chain=fake)
+    assert out == "standby:burn"
+    assert fake.submitted == [([1], [65535]), ([1], [65535])]   # never 5Evil
+    s = read_state(cfg["state_file"])
+    assert last_applied(s) == IDX and cached_weights(s) is None
+
+
+def test_a_failed_fetch_with_no_cache_still_keeps_the_validator_on_chain(tmp_path):
+    cfg, fake = _burn_then(tmp_path)
+    fake.block = DUE_BLOCK
+    out = tick(cfg, now=NOW + INTERVAL_S, client=_dead_client(), chain=fake)
+    assert out == "standby:burn"
+    assert len(fake.submitted) == 2
+
+
+def test_the_no_cache_standby_respects_the_resubmit_interval(tmp_path):
+    cfg, fake = _burn_then(tmp_path)
+    older = _payload_with_epoch(IDX - 1, [["5Evil", 65535]])
+    fake.block = DUE_BLOCK - 1
+    assert tick(cfg, now=NOW + 60, client=_client(older),
+                chain=fake) == "skipped:too-soon"
+    assert len(fake.submitted) == 1
+
+
+def test_no_cache_and_no_burn_target_reports_why_there_was_no_payload(tmp_path):
+    cfg, fake = _burn_then(tmp_path)
+    fake.hotkeys = ["5SomeoneElse"]             # the owner is not on chain
+    fake.block = DUE_BLOCK
+    older = _payload_with_epoch(IDX - 1, [["5Evil", 65535]])
+    out = tick(cfg, now=NOW + INTERVAL_S, client=_client(older), chain=fake)
+    assert out == f"rejected:stale-epoch:{IDX - 1}"
+    assert len(fake.submitted) == 1
