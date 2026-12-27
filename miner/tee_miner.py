@@ -870,17 +870,110 @@ def _assistant_message(msg: dict) -> dict:
 _CACHED_ZERO_DEFAULT = os.environ.get("ENGY_CACHED_ZERO_DEFAULT", "0") not in ("", "0")
 
 
-def _clean_usage(raw: dict) -> dict:
-    u = {"prompt_tokens": int(raw.get("prompt_tokens") or 0),
-         "completion_tokens": int(raw.get("completion_tokens") or 0)}
-    u["total_tokens"] = int(raw.get("total_tokens") or
-                            u["prompt_tokens"] + u["completion_tokens"])
-    details = raw.get("prompt_tokens_details")
-    prompt_details = {}
-    if isinstance(details, dict):
-        prompt_details = {key: int(details[key])
-                          for key in ("cached_tokens", "cache_write_tokens")
-                          if details.get(key) is not None}
+def _count(value) -> int | None:
+    """A serve-reported token count as an int, or None when it is not one.
+
+    The counts come off the wire from a serve this client does not control, so
+    a string, a float, `"n/a"`, NaN or infinity must not raise: by the time
+    usage is read the tokens have already been generated and delivered, and an
+    exception here would turn a served request into an error with no usage at
+    all. A value that is not a finite number is treated as not reported."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return int(f)
+
+
+def _bounded_prompt_details(details, prompt_tokens: int) -> dict:
+    """`cached_tokens` / `cache_write_tokens` as counts that fit inside the
+    prompt they describe: a cache read cannot exceed the prompt, and a cache
+    write cannot exceed what the read left over. Keys the serve did not report
+    stay absent, and so does one it reported as negative or as something that
+    is not a number: that is "unknown", and unknown must not be forwarded as a
+    zero (see _CACHED_ZERO_DEFAULT: a 0 makes the gateway record the whole
+    prompt as a cache write)."""
+    out = {}
+    if not isinstance(details, dict):
+        return out
+    cached = _count(details.get("cached_tokens"))
+    if cached is not None and cached >= 0:
+        out["cached_tokens"] = min(cached, prompt_tokens)
+    write = _count(details.get("cache_write_tokens"))
+    if write is not None and write >= 0:
+        out["cache_write_tokens"] = min(
+            write, prompt_tokens - out.get("cached_tokens", 0))
+    return out
+
+
+def _generations(request: dict, lane: str) -> int:
+    """How many completions one request asks the serve for. The serve's
+    `completion_tokens` is the sum over all of them, so the cap has to be too.
+
+    `n` multiplies on the chat and text lanes; the text lane also forwards
+    `best_of` (every candidate is generated and counted) and a batched
+    `prompt` (a list of strings, or a list of token-id lists). The native
+    /generate lane forwards none of these."""
+    if lane == "generate":
+        return 1
+    per_prompt = max(1, _count(request.get("n")) or 1)
+    batch = 1
+    if lane == "text":
+        per_prompt = max(per_prompt, _count(request.get("best_of")) or 1)
+        p = request.get("prompt")
+        if isinstance(p, list) and p and all(
+                isinstance(x, (str, list)) for x in p):
+            batch = len(p)
+    return per_prompt * batch
+
+
+def _max_completion(request: dict, lane: str = "chat") -> int | None:
+    """The most completion tokens the serve can honestly report for this
+    request, or None when there is no limit to hold the report against.
+
+    Derived from the limit each lane actually SENDS the serve (`_chat_body`,
+    `_text_body`, `_generate_body`), times the number of generations:
+    the chat lane forwards any truthy `max_tokens`, the text lane forwards
+    everything but None (so echo-scoring's `max_tokens: 0` is a real limit of
+    zero), and /generate sends `max_tokens or 1`."""
+    raw = request.get("max_tokens")
+    if lane == "generate":
+        raw = raw or 1
+    elif lane == "text":
+        if raw is None:
+            return None
+    elif not raw:
+        return None
+    per_choice = _count(raw)
+    if per_choice is None or per_choice < 0:
+        return None
+    return per_choice * _generations(request, lane)
+
+
+def _clean_usage(raw: dict, *, max_completion: int | None = None) -> dict:
+    """The serve's usage in the shape the gateway takes, with every count
+    bounded by what it can physically be: nothing negative, no more completion
+    tokens than the request allowed, cache counts inside the prompt, reasoning
+    inside the completion. A serve that reports honestly passes through
+    unchanged; a broken or dishonest one cannot make this client forward a
+    number that is impossible on its face. `engy_miner.py` applies the same
+    rule to the counts it derives itself."""
+    if not isinstance(raw, dict):
+        raw = {}
+    prompt = max(0, _count(raw.get("prompt_tokens")) or 0)
+    completion = max(0, _count(raw.get("completion_tokens")) or 0)
+    if max_completion is not None:
+        completion = min(completion, max_completion)
+    u = {"prompt_tokens": prompt, "completion_tokens": completion,
+         "total_tokens": prompt + completion}
+    prompt_details = _bounded_prompt_details(raw.get("prompt_tokens_details"),
+                                             prompt)
     if (_CACHED_ZERO_DEFAULT and "cached_tokens" not in prompt_details
             and u["prompt_tokens"] > 0):
         prompt_details["cached_tokens"] = 0      # see _CACHED_ZERO_DEFAULT
@@ -901,8 +994,9 @@ def _clean_usage(raw: dict) -> dict:
         nested = raw.get("completion_tokens_details")
         if isinstance(nested, dict):
             reasoning = nested.get("reasoning_tokens")
-    if reasoning is not None:
-        u["reasoning_tokens"] = int(reasoning)
+    reasoning = _count(reasoning)
+    if reasoning is not None and reasoning >= 0:
+        u["reasoning_tokens"] = min(reasoning, completion)
     return u
 
 
@@ -911,14 +1005,12 @@ def _early_usage(prompt_tokens, cached_tokens) -> dict | None:
     wants it, or None when either count is missing (a serve without
     --enable-cache-report reports no cached count: send nothing rather than
     a guessed zero)."""
-    try:
-        pt = int(prompt_tokens)
-        cached = int(cached_tokens)
-    except (TypeError, ValueError):
+    pt, cached = _count(prompt_tokens), _count(cached_tokens)
+    if pt is None or cached is None or pt <= 0 or cached < 0:
         return None
-    if pt <= 0 or cached < 0:
-        return None
-    return {"prompt_tokens": pt, "prompt_tokens_details": {"cached_tokens": cached}}
+    # A cache read is part of the prompt, so it cannot be larger than it.
+    return {"prompt_tokens": pt,
+            "prompt_tokens_details": {"cached_tokens": min(cached, pt)}}
 
 
 def _early_usage_from_headers(headers) -> dict | None:
@@ -1667,8 +1759,11 @@ class Serve:
                     j = r.json()
                     meta = j.get("meta_info") or {}
                     usage = {
-                        "prompt_tokens": meta.get("prompt_tokens") or 0,
-                        "completion_tokens": meta.get("completion_tokens") or 0}
+                        "prompt_tokens": max(0, _count(meta.get("prompt_tokens")) or 0),
+                        "completion_tokens": max(0, _count(meta.get("completion_tokens")) or 0)}
+                    cap = _max_completion(request, "generate")
+                    if cap is not None:
+                        usage["completion_tokens"] = min(usage["completion_tokens"], cap)
                     usage["total_tokens"] = (usage["prompt_tokens"]
                                              + usage["completion_tokens"])
                     # Native /generate reports the prefix-cache hit as a FLAT
@@ -1678,9 +1773,10 @@ class Serve:
                     # rate, which is exactly backwards for span scoring, the
                     # one workload that re-sends an identical multi-thousand
                     # token prefix on every request.
-                    prompt_details = {key: int(meta[key])
-                                      for key in ("cached_tokens", "cache_write_tokens")
-                                      if meta.get(key) is not None}
+                    # Bounded like every other lane: floored at 0 and held
+                    # inside the prompt.
+                    prompt_details = _bounded_prompt_details(
+                        meta, usage["prompt_tokens"])
                     if prompt_details:
                         usage["prompt_tokens_details"] = prompt_details
                     fr = meta.get("finish_reason")
@@ -1696,7 +1792,8 @@ class Serve:
                 j = r.json()
             choice = (j.get("choices") or [{}])[0]
             return _text_completion(model, choice.get("text") or "",
-                                    _clean_usage(j.get("usage") or {}),
+                                    _clean_usage(j.get("usage") or {},
+                                                 max_completion=_max_completion(request, "text")),
                                     choice.get("finish_reason") or "stop",
                                     choice.get("logprobs"))
         finally:
@@ -1783,7 +1880,7 @@ class Serve:
             msg["reasoning_content"] = "".join(reasoning_parts)
         yield "done", _chat_completion(
             request.get("model"), _assistant_message(msg),
-            _clean_usage(usage) if usage else {
+            _clean_usage(usage, max_completion=_max_completion(request, "chat")) if usage else {
                 "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
             finish, logprobs_seen)
 

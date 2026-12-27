@@ -432,21 +432,81 @@ def test_epoch_rollover_is_no_longer_a_special_window(tmp_path):
 
 
 def test_a_replayed_older_epoch_never_reaches_the_chain(tmp_path):
-    # Verification no longer applies any freshness test, so the monotonic
-    # guard is the only thing standing between a genuinely-signed old payload
-    # and the chain. Nothing here consults a clock or a notion of "current
-    # epoch" — only what this validator has already applied.
+    # Verification applies no freshness test, so this validator's own state is
+    # what stands between a genuinely-signed old payload and the chain.
+    # Nothing here consults a clock or a notion of "current epoch" — only what
+    # this validator has already applied.
     cfg = _cfg(tmp_path)
     fake = FakeChain(block=BASE_BLOCK)
     tick(cfg, now=NOW, client=_client(_payload()), chain=fake)      # applies IDX
     assert len(fake.submitted) == 1
+    landed = fake.submitted[0]
 
     older = _payload_with_epoch(IDX - 1, [["5Evil", 65535]])
     fake.block = DUE_BLOCK
     out = tick(cfg, now=NOW + INTERVAL_S, client=_client(older), chain=fake)
-    assert out == "skipped:too-soon"
-    assert len(fake.submitted) == 1                                # nothing new
+    # The old vector is not used. What goes out is the one already on chain.
+    assert out == "resubmitted:cached"
+    assert fake.submitted[1:] == [landed]
     assert last_applied(read_state(cfg["state_file"])) == IDX      # unmoved
+
+
+def test_being_served_an_older_epoch_does_not_take_the_validator_off_chain(tmp_path):
+    # A verified payload older than the applied epoch used to be returned as a
+    # success, so every tick ended in `skipped:too-soon` and nothing was ever
+    # submitted again: last_update aged past activity_cutoff and the validator
+    # fell out of consensus. Replaying an old payload did more damage than
+    # serving nothing, because a failed fetch falls back to the cache. It is
+    # now the same fallback.
+    cfg = _cfg(tmp_path)
+    fake = FakeChain(block=BASE_BLOCK)
+    tick(cfg, now=NOW, client=_client(_payload()), chain=fake)      # applies IDX
+    landed = fake.submitted[0]
+
+    older = _payload_with_epoch(IDX - 1, [["5Evil", 65535]])
+    for n in range(1, 51):               # 50 intervals = 6000 blocks > cutoff
+        fake.block = BASE_BLOCK + n * (DUE_BLOCK - BASE_BLOCK)
+        out = tick(cfg, now=NOW + n * INTERVAL_S, client=_client(older),
+                   chain=fake)
+        assert out == "resubmitted:cached", n
+    state = read_state(cfg["state_file"])
+    assert fake.submitted == [landed] * 51          # never the replayed vector
+    assert last_submit_block(state) == fake.block   # the anchor kept moving
+    assert last_applied(state) == IDX
+
+
+def test_a_newer_epoch_still_applies_after_older_ones_were_served(tmp_path):
+    cfg = _cfg(tmp_path)
+    fake = FakeChain(block=BASE_BLOCK)
+    tick(cfg, now=NOW, client=_client(_payload()), chain=fake)
+    older = _payload_with_epoch(IDX - 1, [["5Evil", 65535]])
+    fake.block = DUE_BLOCK
+    tick(cfg, now=NOW + INTERVAL_S, client=_client(older), chain=fake)
+
+    newer = _payload_with_epoch(IDX + 1, [["5Aaa", 65535]])
+    assert tick(cfg, now=NOW + INTERVAL_S + 1, client=_client(newer),
+                chain=fake) == "applied"
+    assert last_applied(read_state(cfg["state_file"])) == IDX + 1
+
+
+@pytest.mark.parametrize("body", [
+    b'{"v": 1, "netuid": 53, "result_json": "\\ud800"}',   # lone surrogate
+    b"[" * 200_000 + b"]" * 200_000,                        # absurd nesting
+])
+def test_an_unparseable_payload_falls_back_to_the_cache(tmp_path, body):
+    # Both of these used to raise out of the tick instead of reaching the
+    # cache fallback, which stalls a validator just as a stale payload did.
+    cfg = _cfg(tmp_path)
+    fake = FakeChain(block=BASE_BLOCK)
+    tick(cfg, now=NOW, client=_client(_payload()), chain=fake)
+    landed = fake.submitted[0]
+
+    bad = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, content=body)))
+    fake.block = DUE_BLOCK
+    assert tick(cfg, now=NOW + INTERVAL_S, client=bad,
+                chain=fake) == "resubmitted:cached"
+    assert fake.submitted[1:] == [landed]
 
 
 def test_no_cache_and_no_payload_submits_nothing(tmp_path):
@@ -783,3 +843,57 @@ def test_a_skipped_tick_says_when_it_will_act(tmp_path, capsys):
                 chain=fake) == "skipped:too-soon"
     out = capsys.readouterr().out
     assert str(IDX) in out and "20" in out    # epoch, and blocks still to wait
+
+
+# --- an applied epoch with no cached vector (the earlier submit was a standby) ---
+
+def _burn_then(tmp_path):
+    """A validator whose only submission so far was a standby burn: the anchor
+    says epoch IDX is applied, and there is no cached vector."""
+    cfg = _cfg(tmp_path)
+    fake = FakeChain(hotkeys=["5SomeoneElse", EXPECTED_OWNER_HOTKEY])
+    client = _client(_payload_with([["5Ghost", 65535]]))
+    assert tick(cfg, now=NOW, client=client, chain=fake) == "standby:burn"
+    s = read_state(cfg["state_file"])
+    assert last_applied(s) == IDX and cached_weights(s) is None
+    return cfg, fake
+
+
+def test_an_older_epoch_with_no_cache_still_keeps_the_validator_on_chain(tmp_path):
+    # Stale payload + applied epoch + no cache used to return the failure on
+    # every tick without contacting the chain, so last_update aged out.
+    cfg, fake = _burn_then(tmp_path)
+    older = _payload_with_epoch(IDX - 1, [["5Evil", 65535]])
+    fake.block = DUE_BLOCK
+    out = tick(cfg, now=NOW + INTERVAL_S, client=_client(older), chain=fake)
+    assert out == "standby:burn"
+    assert fake.submitted == [([1], [65535]), ([1], [65535])]   # never 5Evil
+    s = read_state(cfg["state_file"])
+    assert last_applied(s) == IDX and cached_weights(s) is None
+
+
+def test_a_failed_fetch_with_no_cache_still_keeps_the_validator_on_chain(tmp_path):
+    cfg, fake = _burn_then(tmp_path)
+    fake.block = DUE_BLOCK
+    out = tick(cfg, now=NOW + INTERVAL_S, client=_dead_client(), chain=fake)
+    assert out == "standby:burn"
+    assert len(fake.submitted) == 2
+
+
+def test_the_no_cache_standby_respects_the_resubmit_interval(tmp_path):
+    cfg, fake = _burn_then(tmp_path)
+    older = _payload_with_epoch(IDX - 1, [["5Evil", 65535]])
+    fake.block = DUE_BLOCK - 1
+    assert tick(cfg, now=NOW + 60, client=_client(older),
+                chain=fake) == "skipped:too-soon"
+    assert len(fake.submitted) == 1
+
+
+def test_no_cache_and_no_burn_target_reports_why_there_was_no_payload(tmp_path):
+    cfg, fake = _burn_then(tmp_path)
+    fake.hotkeys = ["5SomeoneElse"]             # the owner is not on chain
+    fake.block = DUE_BLOCK
+    older = _payload_with_epoch(IDX - 1, [["5Evil", 65535]])
+    out = tick(cfg, now=NOW + INTERVAL_S, client=_client(older), chain=fake)
+    assert out == f"rejected:stale-epoch:{IDX - 1}"
+    assert len(fake.submitted) == 1
