@@ -964,12 +964,18 @@ def _is_final_usage_event(ev: dict) -> bool:
 
 
 def _chat_completion(model, message, usage, finish_reason="stop",
-                     logprobs=None) -> dict:
+                     logprobs=None, matched_stop=None) -> dict:
     if isinstance(message, str):
         message = {"role": "assistant", "content": message}
     choice = {"index": 0, "finish_reason": finish_reason, "message": message}
     if logprobs is not None:
         choice["logprobs"] = logprobs
+    # The caller's stop string that ended the generation (sglang reports it on
+    # the finishing choice; an int there is an EOS token id and is not passed
+    # on). The gateway needs it to tell "hit a stop sequence" from a natural
+    # end: both arrive as finish_reason "stop".
+    if isinstance(matched_stop, str) and matched_stop:
+        choice["matched_stop"] = matched_stop
     return {"id": "chatcmpl-" + uuid.uuid4().hex[:12],
             "object": "chat.completion", "model": model,
             "choices": [choice], "usage": usage}
@@ -1714,6 +1720,7 @@ class Serve:
         reasoning_parts: list[str] = []
         tool_calls: list = []
         logprobs_seen = None
+        matched_stop = None
         early = None            # first chunk's prompt-side usage (see P.chunk)
         first_delta = True
         try:
@@ -1773,6 +1780,7 @@ class Serve:
                                 yield "delta", payload
                             if ch.get("finish_reason"):
                                 finish = ch["finish_reason"]
+                                matched_stop = ch.get("matched_stop")
         finally:
             self._release(url)
 
@@ -1785,7 +1793,7 @@ class Serve:
             request.get("model"), _assistant_message(msg),
             _clean_usage(usage) if usage else {
                 "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            finish, logprobs_seen)
+            finish, logprobs_seen, matched_stop)
 
 
 # --------------------------------------------------------------------- session

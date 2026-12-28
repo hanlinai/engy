@@ -1,0 +1,58 @@
+"""The stop string that ended a generation rides the final choice, so the
+gateway can report `stop_sequence` on the Messages API. An EOS token id (an
+int) is a natural end and is not passed on."""
+import asyncio
+import json
+
+from miner import tee_miner as tm
+
+MSGS = {"messages": [{"role": "user", "content": "count"}], "stop": ["5"]}
+USAGE = {"prompt_tokens": 9, "completion_tokens": 8, "total_tokens": 17}
+REAL_CLIENT = tm.httpx.AsyncClient
+
+
+def _sse(*events):
+    return b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) \
+        + b"data: [DONE]\n\n"
+
+
+def _done(monkeypatch, final_choice):
+    sse = _sse({"choices": [{"index": 0, "delta": {"content": "1, 2, 3, 4, "}}]},
+               {"choices": [{"index": 0, "delta": {}, **final_choice}]},
+               {"choices": [], "usage": USAGE})
+
+    def handler(request):
+        return tm.httpx.Response(200, content=sse,
+                                 headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(
+        tm.httpx, "AsyncClient",
+        lambda *a, **kw: REAL_CLIENT(*a, transport=tm.httpx.MockTransport(handler), **kw))
+    serve = tm.Serve(["http://x/v1"], "/model", 60.0, tm.resolve_dialect("glm-5.2", None))
+
+    async def run():
+        return [x async for x in serve.stream(dict(MSGS))]
+
+    kind, out = asyncio.run(run())[-1]
+    assert kind == "done"
+    return out["choices"][0]
+
+
+def test_matched_stop_string_reaches_the_final_choice(monkeypatch):
+    choice = _done(monkeypatch, {"finish_reason": "stop", "matched_stop": "5"})
+    assert choice["finish_reason"] == "stop" and choice["matched_stop"] == "5"
+    assert choice["message"]["content"] == "1, 2, 3, 4, "
+
+
+def test_natural_end_has_no_matched_stop(monkeypatch):
+    for final in ({"finish_reason": "stop"}, {"finish_reason": "stop", "matched_stop": None},
+                  {"finish_reason": "stop", "matched_stop": 151336},     # EOS token id
+                  {"finish_reason": "stop", "matched_stop": ""},
+                  {"finish_reason": "length"}):
+        assert "matched_stop" not in _done(monkeypatch, final), final
+
+
+def test_chat_completion_helper_default_is_unchanged():
+    out = tm._chat_completion("m", "hi", USAGE)
+    assert out["choices"] == [{"index": 0, "finish_reason": "stop",
+                               "message": {"role": "assistant", "content": "hi"}}]
