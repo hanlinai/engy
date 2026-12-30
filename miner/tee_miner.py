@@ -1135,6 +1135,15 @@ def _vllm_kv_from_metrics(text: str) -> dict | None:
             "ranks": len(usage)}
 
 
+# One TLS context for every client that talks to the serve. Without `verify=`,
+# each `httpx.AsyncClient()` loads the whole CA bundle again: 15.9 ms of CPU on
+# the event loop per request, even for an http:// serve that never uses TLS.
+# That alone capped a worker at ~47 requests/s while the engine sat idle
+# (2026-12-30, account sending 3.5k-token prompts with 14-token answers). It is
+# httpx's own default context, so an https:// serve is verified exactly as before.
+_SERVE_TLS = httpx.create_ssl_context()
+
+
 class Serve:
     """The local OpenAI-compatible serve, least-in-flight balanced across urls.
 
@@ -1206,7 +1215,8 @@ class Serve:
         down: set[str] = set()
         worst = "ok"
         async with httpx.AsyncClient(
-                timeout=httpx.Timeout(timeout, connect=4.0)) as c:
+                timeout=httpx.Timeout(timeout, connect=4.0),
+                verify=_SERVE_TLS) as c:
             for u in self.urls:
                 try:
                     state = ("ok" if (await c.get(self._root(u) + "/health")
@@ -1264,7 +1274,8 @@ class Serve:
         Never raises; only called on the timeout path, never on every probe."""
         try:
             async with httpx.AsyncClient(
-                    timeout=httpx.Timeout(timeout, connect=2.0)) as c:
+                    timeout=httpx.Timeout(timeout, connect=2.0),
+                    verify=_SERVE_TLS) as c:
                 for u in self.load_urls:
                     try:
                         r = await c.get(self._root(u) + "/get_load")
@@ -1457,7 +1468,7 @@ class Serve:
         engines = []        # (role, pf, gen) per /v1/loads serve, for PD
         try:
             timeout = httpx.Timeout(4.0, connect=3.0)
-            async with httpx.AsyncClient(timeout=timeout) as c:
+            async with httpx.AsyncClient(timeout=timeout, verify=_SERVE_TLS) as c:
                 await self._probe_dp(c)
                 for u in self.load_urls:
                     root = self._root(u)
@@ -1657,7 +1668,7 @@ class Serve:
         model = request.get("model")
         timeout = httpx.Timeout(self.read_timeout, connect=10.0)
         try:
-            async with httpx.AsyncClient(timeout=timeout) as c:
+            async with httpx.AsyncClient(timeout=timeout, verify=_SERVE_TLS) as c:
                 if is_span_scoring(request):
                     r = await c.post(self._root(url) + "/generate",
                                      content=_json_body(self._dp_route(
@@ -1717,7 +1728,7 @@ class Serve:
         early = None            # first chunk's prompt-side usage (see P.chunk)
         first_delta = True
         try:
-            async with httpx.AsyncClient(timeout=timeout) as c:
+            async with httpx.AsyncClient(timeout=timeout, verify=_SERVE_TLS) as c:
                 async with c.stream("POST", self._v1(url) + "/chat/completions",
                                     content=_json_body(body),
                                     headers=_JSON_HEADERS) as r:
