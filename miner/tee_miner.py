@@ -963,13 +963,38 @@ def _is_final_usage_event(ev: dict) -> bool:
                               for ch in choices)
 
 
+def _caller_stop(request: dict, choice: dict):
+    """The caller's stop string that ended this choice, or None.
+
+    sglang reports what ended the generation as `matched_stop` on the finishing
+    choice, vLLM as `stop_reason`. Either can also be an EOS token id (an int)
+    or a stop string of the chat template's own, which are natural ends. Only a
+    string the caller sent in `stop` is passed on, so a template token is never
+    reported as the caller's stop sequence."""
+    matched = choice.get("matched_stop")
+    if matched is None:
+        matched = choice.get("stop_reason")
+    stops = request.get("stop")
+    if isinstance(stops, str):
+        stops = [stops]
+    if (isinstance(matched, str) and matched
+            and isinstance(stops, list) and matched in stops):
+        return matched
+    return None
+
+
 def _chat_completion(model, message, usage, finish_reason="stop",
-                     logprobs=None) -> dict:
+                     logprobs=None, matched_stop=None) -> dict:
     if isinstance(message, str):
         message = {"role": "assistant", "content": message}
     choice = {"index": 0, "finish_reason": finish_reason, "message": message}
     if logprobs is not None:
         choice["logprobs"] = logprobs
+    # The caller's stop string that ended the generation (see _caller_stop).
+    # The gateway needs it to tell "hit a stop sequence" from a natural end:
+    # both arrive as finish_reason "stop".
+    if isinstance(matched_stop, str) and matched_stop:
+        choice["matched_stop"] = matched_stop
     return {"id": "chatcmpl-" + uuid.uuid4().hex[:12],
             "object": "chat.completion", "model": model,
             "choices": [choice], "usage": usage}
@@ -1714,6 +1739,7 @@ class Serve:
         reasoning_parts: list[str] = []
         tool_calls: list = []
         logprobs_seen = None
+        matched_stop = None
         early = None            # first chunk's prompt-side usage (see P.chunk)
         first_delta = True
         try:
@@ -1773,6 +1799,7 @@ class Serve:
                                 yield "delta", payload
                             if ch.get("finish_reason"):
                                 finish = ch["finish_reason"]
+                                matched_stop = _caller_stop(request, ch)
         finally:
             self._release(url)
 
@@ -1785,7 +1812,7 @@ class Serve:
             request.get("model"), _assistant_message(msg),
             _clean_usage(usage) if usage else {
                 "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            finish, logprobs_seen)
+            finish, logprobs_seen, matched_stop)
 
 
 # --------------------------------------------------------------------- session
